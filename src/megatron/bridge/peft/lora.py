@@ -34,16 +34,13 @@ from megatron.bridge.peft.lora_layers import (
 )
 from megatron.bridge.peft.module_matcher import ModuleMatcher
 from megatron.bridge.peft.utils import (
-    GroupedExpertLinearAdapter,
     ParallelLinearAdapter,
-    SharedOuterGroupedExpertAdapter,
-    adapter_params_dtype,
     align_expert_dim_for_tp,
     get_adapter_attributes_from_linear,
     get_effective_lora_dim,
     is_expert_linear,
-    is_grouped_expert_linear,
     is_modelopt_linear,
+    select_grouped_expert_adapter,
 )
 
 
@@ -207,15 +204,15 @@ class LoRA(PEFT, ModuleMatcher):
                 is_expert=is_expert,
                 input_is_parallel=attrs.input_is_parallel,
             )
-            is_grouped_expert_name = is_grouped_expert_linear(full_name)
-            use_shared_outer_adapter = self.experts_shared_outer_loras and is_grouped_expert_name
-            use_per_expert_adapter = (
-                is_grouped_expert_name and not self.share_expert_adapters and not use_shared_outer_adapter
+            grouped_expert_adapter = select_grouped_expert_adapter(
+                module,
+                full_name,
+                share_expert_adapters=self.share_expert_adapters,
+                experts_shared_outer_loras=self.experts_shared_outer_loras,
             )
-            use_grouped_expert_adapter = use_shared_outer_adapter or use_per_expert_adapter
 
             enable_op_fuser = (
-                not use_grouped_expert_adapter
+                grouped_expert_adapter is None
                 and (
                     self.use_transformer_engine_op_fuser
                     or getattr(module.config, "use_transformer_engine_op_fuser", False)
@@ -225,12 +222,6 @@ class LoRA(PEFT, ModuleMatcher):
             )
 
             logger.info(f"Adding lora to: {full_name}")
-            if use_shared_outer_adapter:
-                adapter_cls = SharedOuterGroupedExpertAdapter
-            elif use_per_expert_adapter:
-                adapter_cls = GroupedExpertLinearAdapter
-            else:
-                adapter_cls = ParallelLinearAdapter
             adapter_kwargs = dict(
                 base_linear_name=full_name,
                 activation="identity",
@@ -242,15 +233,13 @@ class LoRA(PEFT, ModuleMatcher):
                 model_parallel_config=module.config,
                 alpha=self.alpha,
                 base_linear_is_parallel=attrs.base_linear_is_parallel,
+                fused_gate_up=name == "linear_fc1" and module.config.gated_linear_unit,
             )
-            if use_grouped_expert_adapter:
-                first_param = next(module.parameters())
-                adapter_kwargs.update(
-                    num_local_experts=module.num_gemms,
-                    params_device=first_param.device,
-                    params_dtype=adapter_params_dtype(module),
-                )
+            if grouped_expert_adapter is not None:
+                adapter_cls, grouped_kwargs = grouped_expert_adapter
+                adapter_kwargs.update(grouped_kwargs)
             else:
+                adapter_cls = ParallelLinearAdapter
                 adapter_kwargs.update(
                     is_expert=is_expert,
                     a2a_experimental=self.a2a_experimental,
