@@ -1256,6 +1256,12 @@ class ParallelLinearAdapter(nn.Module):
         else:
             model_parallel_config.sequence_parallel = False  # SP is irrelevant for TP-sharded LoRA linears
 
+        # The caller of a base linear with its TP communication disabled (shared experts under
+        # moe_shared_expert_overlap) does the TP sums itself: of linear_fc2's output, and of linear_fc1's input
+        # gradient. The adapter leaves both to the caller too, or they are added up once more per TP rank.
+        caller_reduces = disable_tensor_parallel_comm and not is_expert
+        self.caller_reduces_output = caller_reduces and input_is_parallel
+
         if not replicate_adapter and input_is_parallel:
             self.linear_in = RowParallelLinear(
                 in_features,
@@ -1276,7 +1282,7 @@ class ParallelLinearAdapter(nn.Module):
                 bias=False,
                 gather_output=True,
                 init_method=self._get_init_fn(column_init_method, fan_in=in_features, fan_out=dim),
-                disable_grad_reduce=_sequence_parallel,
+                disable_grad_reduce=_sequence_parallel or caller_reduces,
                 is_expert=is_expert,
                 tp_group=self.tp_group,
             )
@@ -1292,6 +1298,7 @@ class ParallelLinearAdapter(nn.Module):
                 and input_is_parallel
                 and _sequence_parallel
                 or (disable_tensor_parallel_comm and not input_is_parallel)
+                or self.caller_reduces_output
             ):
                 lin_out_gather_output = False
 
@@ -1503,6 +1510,13 @@ class ParallelLinearAdapter(nn.Module):
         if self.config.cpu_offloading and self.config.cpu_offloading_activations:
             x.activation_offloading = True
         x, _ = self.linear_out(x)
+
+        if self.caller_reduces_output:
+            # This rank's output features at their offset, zeros elsewhere: the caller's sum over TP assembles them.
+            features = x.shape[-1]
+            ranks_before = get_pg_rank(self.tp_group)
+            ranks_after = get_pg_size(self.tp_group) - 1 - ranks_before
+            x = nn.functional.pad(x, (ranks_before * features, ranks_after * features))
 
         if not self.disable_sequence_parallel_comm and self.input_is_parallel and not self.is_expert:
             # for attention_dense and linear_fc2
